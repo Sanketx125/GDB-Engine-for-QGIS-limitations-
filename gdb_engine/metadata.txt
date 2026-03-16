@@ -1,0 +1,22 @@
+[general]
+name= GDB Engine Tools
+qgisMinimumVersion=3.16
+description=Fixes QGIS limitations with ESRI File GDB - auto-applies workspace domains, cascading Class→Sub_Class, and provides Workspace Domains viewer like ArcCatalog
+version=1.0.0
+author=GDB Engine
+email=
+about=Automatically fixes all QGIS limitations when working with ESRI File GDB:
+    1. Class field shows labeled dropdown (not raw integer codes)
+    2. Sub_Class cascades based on selected Class - exactly like ArcGIS
+    3. All domain fields get proper dropdowns from GDB workspace domains
+    4. Survey Date gets calendar date picker
+    5. Workspace Domains viewer dialog (like ArcCatalog Domains popup)
+    All fixes apply automatically when GDB layers are loaded - no manual scripts needed.
+tracker=
+repository=
+tags=gdb,geodatabase,domains,editing
+homepage=
+category=Vector
+icon=icon.png
+experimental=False
+deprecated=False
