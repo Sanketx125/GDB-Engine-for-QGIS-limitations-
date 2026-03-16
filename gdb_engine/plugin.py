@@ -161,5 +161,12 @@ class GDBEnginePlugin:
                 "Check that GDAL ≥ 3.3 is installed.")
             return
 
-        dlg = WorkspaceDomainsDialog(engine, self.iface.mainWindow())
-        dlg.exec_()
+        if not hasattr(self, '_domains_dlg') or not self._domains_dlg.isVisible():
+            self._domains_dlg = WorkspaceDomainsDialog(engine, self.iface.mainWindow())
+            # Ensure dialog cleans up when closed
+            from qgis.PyQt.QtCore import Qt
+            self._domains_dlg.setAttribute(Qt.WA_DeleteOnClose)
+            self._domains_dlg.show()
+        else:
+            self._domains_dlg.raise_()
+            self._domains_dlg.activateWindow()
