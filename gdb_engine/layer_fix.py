@@ -1,162 +1,390 @@
 """
 layer_fix.py
-Applies ValueMap / DateTime widgets and injects cascading form init.
+Applies ValueMap / DateTime / Range widgets and injects cascading form init.
+Works with ANY GDB schema -- field names are read from metadata, not hard-coded.
+
+KEY: All engine lookups use the OGR layer name (e.g. "BuildingFootprint"),
+     NOT the QGIS layer name (e.g. "AMRUT2.0_NEW_GDB12-9-25 -- BuildingFootprint").
 """
 
-import json
-import base64
-from qgis.core import QgsVectorLayer, QgsEditorWidgetSetup, QgsEditFormConfig
-from .gdb_engine import GDBEngine, get_gdb_path, get_ogr_layer_name
-
+import logging
+from qgis.core import (
+    QgsVectorLayer, QgsEditorWidgetSetup, QgsEditFormConfig,
+    QgsCategorizedSymbolRenderer, QgsRendererCategory, QgsSymbol, QgsWkbTypes,
+)
+from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import QComboBox, QLineEdit
 
-_ENGINE_CACHE = {}
+from .gdb_engine import get_engine, register_engine, get_gdb_path, get_ogr_layer_name
 
-def get_cached_engine(gdb_path):
-    if gdb_path not in _ENGINE_CACHE:
-        _ENGINE_CACHE[gdb_path] = GDBEngine(gdb_path)
-    return _ENGINE_CACHE[gdb_path]
+log = logging.getLogger("GDBEngine")
+
+
+# ---------------------------------------------------------------------------
+#  Widget helpers
+# ---------------------------------------------------------------------------
 
 def _find(dlg, name):
-    w = dlg.findChild(QComboBox, name)
-    if w: return w
-    w = dlg.findChild(QLineEdit, name)
-    if w: return w
-    for c in dlg.findChildren(QComboBox):
-        if c.objectName().lower() == name.lower(): return c
-    for c in dlg.findChildren(QLineEdit):
-        if c.objectName().lower() == name.lower(): return c
+    """Find a widget by object name (case-insensitive), ComboBox or LineEdit."""
+    name_lower = name.lower()
+    for cls in (QComboBox, QLineEdit):
+        w = dlg.findChild(cls, name)
+        if w:
+            return w
+    for cls in (QComboBox, QLineEdit):
+        for c in dlg.findChildren(cls):
+            if c.objectName().lower() == name_lower:
+                return c
     return None
 
-def _fill_sub(sw, cs, class_code):
-    # Normalize code — handles int, float, str, None
-    if class_code is None:
-        key = ''
-    else:
-        try:
-            key = str(int(float(str(class_code))))
-        except (ValueError, TypeError):
-            key = str(class_code).strip()
-    m = cs.get(key, {})
-    if not isinstance(sw, QComboBox): return
-    prev = sw.currentData()
-    sw.blockSignals(True)
-    sw.clear()
-    sw.addItem('(NULL)', None)
-    for c, l in sorted(m.items(), key=lambda x: x[1]):
-        sw.addItem(l, c)
-    for i in range(sw.count()):
-        if sw.itemData(i) == prev:
-            sw.setCurrentIndex(i); break
-    sw.blockSignals(False)
+
+def _get_feature_value(feature, field_name):
+    """Read a feature attribute with case-insensitive fallback."""
+    try:
+        return feature[field_name]
+    except (KeyError, Exception):
+        pass
+    fl = field_name.lower()
+    for i in range(feature.fields().count()):
+        if feature.fields().at(i).name().lower() == fl:
+            return feature[i]
+    return None
+
+
+def _normalize_code(code):
+    """Normalize a subtype code to a string key for dict lookup."""
+    if code is None:
+        return ''
+    try:
+        return str(int(float(str(code))))
+    except (ValueError, TypeError):
+        return str(code).strip()
+
+
+def _fill_dependent(widget, domain_map, subtype_code):
+    """Populate a dependent ComboBox for the given subtype code."""
+    key = _normalize_code(subtype_code)
+    values = domain_map.get(key, {})
+    if not isinstance(widget, QComboBox):
+        return
+    prev = widget.currentData()
+    widget.blockSignals(True)
+    widget.clear()
+    widget.addItem('(NULL)', None)
+    for code, label in sorted(values.items(), key=lambda x: x[1]):
+        widget.addItem(label, code)
+    for i in range(widget.count()):
+        if widget.itemData(i) == prev:
+            widget.setCurrentIndex(i)
+            break
+    widget.blockSignals(False)
+
+
+def _replace_lineedit_with_combo(dialog, widget, object_name):
+    """Swap a QLineEdit for a QComboBox inside the same layout slot."""
+    if not isinstance(widget, QLineEdit):
+        return widget
+    parent = widget.parent()
+    layout = parent.layout() if parent else None
+    combo = QComboBox(parent)
+    combo.setObjectName(object_name)
+    if layout:
+        idx = layout.indexOf(widget)
+        if idx >= 0:
+            layout.replaceWidget(widget, combo)
+            widget.hide()
+            return combo
+    return widget
+
+
+# ---------------------------------------------------------------------------
+#  Form init (called by QGIS when a feature edit form opens)
+# ---------------------------------------------------------------------------
 
 def gdb_engine_form_open(dialog, layer, feature):
     """
-    Global form init function. 
-    Called natively by QGIS when a feature edit form opens, avoiding Macro warnings.
+    Universal cascading form-init.
+    Uses OGR layer name for engine lookup so it works regardless of how
+    QGIS names the layer (e.g. "GDB_Name -- FeatureClass").
+
+    Handles:
+      - Subtype field (Class) dropdown from subtype_domain
+      - All dependent fields (Sub_Class, etc.) cascade filtering
+      - Auto-fill of any "Code" field from the first dependent field's code value
     """
     gdb_path = get_gdb_path(layer)
-    if not gdb_path: return
-    
-    engine = get_cached_engine(gdb_path)
-    lname = layer.name().lower()
-    
-    cd, cs = engine.get_cascade_data(lname)
-    if not cd and not cs: return
+    if not gdb_path:
+        return
 
-    cw = _find(dialog, 'Class')
-    sw = _find(dialog, 'Sub_Class')
-    codew = _find(dialog, 'Code')
+    engine = get_engine(gdb_path)
+    if engine is None:
+        return
 
-    # Replace Sub_Class LineEdit with ComboBox if needed
-    if sw and isinstance(sw, QLineEdit):
-        p  = sw.parent()
-        lo = p.layout() if p else None
-        cb = QComboBox(p)
-        cb.setObjectName('Sub_Class')
-        if lo:
-            i = lo.indexOf(sw)
-            if i >= 0:
-                lo.replaceWidget(sw, cb)
-                sw.hide()
-                sw = cb
+    # --- CRITICAL: use OGR name, not QGIS layer name ---
+    ogr_name = get_ogr_layer_name(layer)
+    cascade  = engine.get_cascade_data(ogr_name)
+    if not cascade:
+        cascade = engine.get_cascade_data(layer.name())  # fallback
+    if not cascade:
+        return
 
-    # Populate Sub_Class based on current Class value
-    if sw and isinstance(sw, QComboBox) and cw:
-        # Get the raw field code from the feature directly — more reliable than widget
-        raw_code = feature['Class']
-        _fill_sub(sw, cs, raw_code)
+    subtype_field    = cascade['subtype_field']
+    subtype_domain   = cascade['subtype_domain']
+    dependent_fields = cascade['dependent_fields']
 
-        # Restore existing Sub_Class value
-        existing = feature['Sub_Class']
-        for i in range(sw.count()):
-            if sw.itemData(i) == existing or sw.itemText(i) == str(existing or ''):
-                sw.setCurrentIndex(i); break
+    if not subtype_domain or not dependent_fields:
+        return
 
-        # When Class changes, update Sub_Class
-        cap = sw
-        def _on_class_changed(index, sw=cap, cw=cw, cs=cs):
-            code = cw.itemData(index)  # use index directly — more reliable than currentData()
-            _fill_sub(sw, cs, code)
-    
-        try: cw.currentIndexChanged.disconnect()
-        except: pass
-        cw.currentIndexChanged.connect(_on_class_changed)
+    # Find the subtype widget (Class / Type / Category / etc.)
+    subtype_widget = _find(dialog, subtype_field)
+    if not subtype_widget:
+        log.warning("Subtype widget '%s' not found in form for '%s'",
+                    subtype_field, ogr_name)
+        return
 
-        # When Sub_Class changes, update Code
-        if codew:
-            def _on_subclass_changed(index, sw=cap, codew=codew):
-                val = sw.itemData(index)
-                if val is not None:
-                    codew.setText(str(val))
-                else:
-                    codew.setText("")
-            
-            try: sw.currentIndexChanged.disconnect()
-            except: pass
-            sw.currentIndexChanged.connect(_on_subclass_changed)
-            # Init Code field
-            _on_subclass_changed(sw.currentIndex())
+    # Get the current subtype value (set by QgsDefaultValue for new features,
+    # or from stored data for existing features)
+    current_subtype = _get_feature_value(feature, subtype_field)
 
-def configure_layer(layer, engine: GDBEngine):
-    """Apply all widget fixes to a single layer. Returns number of fields fixed."""
+    # Set up EACH dependent field
+    dep_widgets = {}
+    for dep_field, domain_map in dependent_fields.items():
+        dep_w = _find(dialog, dep_field)
+        if not dep_w:
+            continue
+
+        dep_w = _replace_lineedit_with_combo(dialog, dep_w, dep_field)
+        if not isinstance(dep_w, QComboBox):
+            continue
+
+        dep_widgets[dep_field] = (dep_w, domain_map)
+
+        # Populate with values for the current subtype
+        _fill_dependent(dep_w, domain_map, current_subtype)
+
+        # Restore the existing stored value (for editing existing features)
+        existing = _get_feature_value(feature, dep_field)
+        if existing is not None:
+            for i in range(dep_w.count()):
+                if dep_w.itemData(i) == existing or dep_w.itemText(i) == str(existing):
+                    dep_w.setCurrentIndex(i)
+                    break
+
+    # -----------------------------------------------------------------------
+    # Find "Code" field: any string/text field with "code" in its name that is
+    # NOT the subtype field and NOT a dependent field.
+    # When Sub_Class changes, Code auto-fills with the selected code value.
+    # -----------------------------------------------------------------------
+    code_widget = None
+    skip_lowers = {subtype_field.lower()} | {df.lower() for df in dependent_fields}
+    for f in layer.fields():
+        if 'code' in f.name().lower() and f.name().lower() not in skip_lowers:
+            w = _find(dialog, f.name())
+            if w and isinstance(w, QLineEdit):
+                code_widget = w
+                break
+
+    def _set_code(dep_w):
+        """Write the dep_w's current itemData (raw code) into the Code field."""
+        if code_widget is None:
+            return
+        val = dep_w.itemData(dep_w.currentIndex())
+        code_widget.setText(str(val) if val is not None else '')
+
+    # Initialise Code from the first dependent field's current selection
+    if code_widget and dep_widgets:
+        first_dep_w = next(iter(dep_widgets.values()))[0]
+        _set_code(first_dep_w)
+
+    # -----------------------------------------------------------------------
+    # Wire signals
+    # -----------------------------------------------------------------------
+    if isinstance(subtype_widget, QComboBox) and dep_widgets:
+        # Capture references for the closure
+        _cw  = code_widget
+        _deps = dep_widgets
+
+        def _on_subtype_changed(index,
+                                sw=subtype_widget, deps=_deps, cw=_cw):
+            code = sw.itemData(index)
+            for _, (dw, dm) in deps.items():
+                _fill_dependent(dw, dm, code)
+            # After refilling, update Code from first dep
+            if cw and deps:
+                first_dw = next(iter(deps.values()))[0]
+                val = first_dw.itemData(first_dw.currentIndex())
+                cw.setText(str(val) if val is not None else '')
+
+        try:
+            subtype_widget.currentIndexChanged.disconnect()
+        except (TypeError, RuntimeError):
+            pass
+        subtype_widget.currentIndexChanged.connect(_on_subtype_changed)
+
+    # When the first dependent field changes manually, update Code
+    if code_widget and dep_widgets:
+        first_dep_w = next(iter(dep_widgets.values()))[0]
+        _cw = code_widget
+
+        def _on_dep_changed(index, dw=first_dep_w, cw=_cw):
+            val = dw.itemData(index)
+            cw.setText(str(val) if val is not None else '')
+
+        try:
+            first_dep_w.currentIndexChanged.disconnect()
+        except (TypeError, RuntimeError):
+            pass
+        first_dep_w.currentIndexChanged.connect(_on_dep_changed)
+
+
+# Register once so QGIS CodeSourceEnvironment finds it
+import __main__                                        # noqa: E402
+__main__.gdb_engine_form_open = gdb_engine_form_open
+
+
+# ---------------------------------------------------------------------------
+#  Subtype renderer
+# ---------------------------------------------------------------------------
+
+def _apply_subtype_renderer(layer, cascade):
+    """Apply a QgsCategorizedSymbolRenderer so the canvas shows per-subtype colours.
+
+    Uses the same HSL hue-rotation formula as the Create Features panel so the
+    legend colours always match what the panel shows.
+    Skips layers that already have a categorized renderer (don't override
+    something the user set up manually).
+    """
+    # Already categorized — leave it alone
+    if isinstance(layer.renderer(), QgsCategorizedSymbolRenderer):
+        return
+
+    subtype_field = cascade['subtype_field']
+    subtype_domain = cascade['subtype_domain']
+    if not subtype_field or not subtype_domain:
+        return
+
+    # Confirm the field actually exists in this layer
+    if layer.fields().indexFromName(subtype_field) < 0:
+        return
+
+    geom_type = layer.geometryType()
+    items = sorted(subtype_domain.items(), key=lambda kv: kv[1])
+    total = len(items)
+
+    categories = []
+    for idx, (code, label) in enumerate(items):
+        hue = (idx * 360 // total) % 360
+        color = QColor.fromHsl(hue, 120, 180)
+
+        symbol = QgsSymbol.defaultSymbol(geom_type)
+        if symbol is None:
+            continue
+        symbol.setColor(color)
+
+        # Match the field's stored type: integer if possible, else string
+        try:
+            val = int(float(str(code)))
+        except (ValueError, TypeError):
+            val = str(code)
+
+        categories.append(QgsRendererCategory(val, symbol, label))
+
+    if not categories:
+        return
+
+    layer.setRenderer(QgsCategorizedSymbolRenderer(subtype_field, categories))
+    layer.triggerRepaint()
+
+
+# ---------------------------------------------------------------------------
+#  Layer configuration
+# ---------------------------------------------------------------------------
+
+def configure_layer(layer, engine):
+    """Apply all widget fixes to a single layer.  Returns number of fields fixed."""
     if not isinstance(layer, QgsVectorLayer):
         return 0
 
-    lname    = layer.name().lower()
+    register_engine(engine)
+
+    # --- CRITICAL: use OGR name for engine lookups ---
     ogr_name = get_ogr_layer_name(layer)
-    fields   = layer.fields()
-    fixes    = 0
-    cascaded = engine.is_cascaded_layer(lname)
+
+    fields  = layer.fields()
+    fixes   = 0
+
+    # --- Cascade / subtype data (looked up by OGR name) ---
+    cascade  = engine.get_cascade_data(ogr_name)
+    if cascade is None:
+        cascade = engine.get_cascade_data(layer.name())  # fallback
+    cascaded = cascade is not None
+
+    # Subtype field name (e.g. "Class") and its domain (code -> label)
+    subtype_field_lower = cascade['subtype_field'].lower() if cascaded else None
+    subtype_domain      = cascade['subtype_domain']         if cascaded else {}
+
+    # Dependent field names in lowercase (e.g. {"sub_class"})
+    dep_field_lowers = set()
+    if cascaded:
+        for df in cascade['dependent_fields']:
+            dep_field_lowers.add(df.lower())
 
     for idx, field in enumerate(fields):
         fname  = field.name()
         flower = fname.lower()
 
-        # Sub_Class on cascaded layers — handled by form init, set plain TextEdit
-        if flower == 'sub_class' and cascaded:
-            cd, cs = engine.get_cascade_data(lname)
-            # Collect ALL subclass values across all classes as fallback
-            all_sub_vals = {}
-            for sub_dict in cs.values():
-                all_sub_vals.update(sub_dict)
-            if all_sub_vals:
-                vm = {lbl: code for code, lbl in sorted(all_sub_vals.items(), key=lambda x: x[1])}
-                layer.setEditorWidgetSetup(idx, QgsEditorWidgetSetup('ValueMap', {'map': vm}))
-            fixes += 1
-            continue
-
-        domain_name = engine.get_domain_for_field(lname, ogr_name, fname)
-
-        if domain_name and domain_name in engine.all_domains:
-            vals = engine.all_domains[domain_name]
-            vm   = {lbl: code for code, lbl in sorted(vals.items(), key=lambda x: x[1])}
+        # --- Subtype field (e.g. "Class"): ValueMap from subtype_domain ---
+        if cascaded and flower == subtype_field_lower and subtype_domain:
+            vm = [{label: code
+                  for code, label in sorted(subtype_domain.items(), key=lambda x: x[1])}]
             layer.setEditorWidgetSetup(
                 idx, QgsEditorWidgetSetup('ValueMap', {'map': vm}))
             fixes += 1
+            continue
 
-        elif (field.typeName().lower() in ('date', 'datetime')
-              or 'date' in flower or fname == 'SVY_Date'):
+        # --- Dependent fields (e.g. "Sub_Class"): ValueMap of ALL values ---
+        if cascaded and flower in dep_field_lowers:
+            dep_key = next((df for df in cascade['dependent_fields']
+                            if df.lower() == flower), None)
+            if dep_key:
+                domain_map = cascade['dependent_fields'][dep_key]
+                all_vals = {}
+                for sub_dict in domain_map.values():
+                    all_vals.update(sub_dict)
+                if all_vals:
+                    vm = [{lbl: code for code, lbl in
+                          sorted(all_vals.items(), key=lambda x: x[1])}]
+                    layer.setEditorWidgetSetup(
+                        idx, QgsEditorWidgetSetup('ValueMap', {'map': vm}))
+                fixes += 1
+                continue
+
+        # --- Regular domain fields: ValueMap or Range ---
+        domain_name = engine.get_domain_for_field(layer.name(), ogr_name, fname)
+
+        if domain_name:
+            meta = engine.get_domain_meta(domain_name)
+
+            if meta and meta['domain_type'] == 'Range':
+                cfg = {'AllowNull': True, 'Style': 'SpinBox'}
+                if meta.get('min_value') is not None:
+                    cfg['Min'] = meta['min_value']
+                if meta.get('max_value') is not None:
+                    cfg['Max'] = meta['max_value']
+                layer.setEditorWidgetSetup(
+                    idx, QgsEditorWidgetSetup('Range', cfg))
+                fixes += 1
+
+            elif domain_name in engine.all_domains and engine.all_domains[domain_name]:
+                vals = engine.all_domains[domain_name]
+                vm = [{lbl: code for code, lbl in
+                      sorted(vals.items(), key=lambda x: x[1])}]
+                layer.setEditorWidgetSetup(
+                    idx, QgsEditorWidgetSetup('ValueMap', {'map': vm}))
+                fixes += 1
+
+        # --- Date fields (by field type only) ---
+        elif field.typeName().lower() in ('date', 'datetime'):
             layer.setEditorWidgetSetup(idx, QgsEditorWidgetSetup('DateTime', {
                 'display_format': 'dd-MM-yyyy',
                 'field_format':   'yyyy-MM-dd',
@@ -165,19 +393,17 @@ def configure_layer(layer, engine: GDBEngine):
             }))
             fixes += 1
 
-    # Inject cascading form init
-    if cascaded:
-        cd, cs = engine.get_cascade_data(lname)
-        if cd:
-            # Register the function into the global QGIS namespace so CodeSourceEnvironment finds it
-            import __main__
-            __main__.gdb_engine_form_open = gdb_engine_form_open
+    # --- Inject cascading form init ---
+    if cascaded and cascade['dependent_fields']:
+        cfg = layer.editFormConfig()
+        cfg.setInitFunction('gdb_engine_form_open')
+        cfg.setInitCodeSource(QgsEditFormConfig.CodeSourceEnvironment)
+        layer.setEditFormConfig(cfg)
+        fixes += 1
 
-            cfg = layer.editFormConfig()
-            cfg.setInitFunction('gdb_engine_form_open')
-            cfg.setInitCodeSource(QgsEditFormConfig.CodeSourceEnvironment)
-            layer.setEditFormConfig(cfg)
-            fixes += 1
+    # --- Apply per-subtype colour renderer so canvas matches the panel ---
+    if cascaded and cascade.get('subtype_domain'):
+        _apply_subtype_renderer(layer, cascade)
 
     return fixes
 
@@ -187,7 +413,7 @@ def configure_all_layers(project=None):
     from qgis.core import QgsProject
     prj = project or QgsProject.instance()
 
-    engines = {}  # gdb_path → GDBEngine
+    engines = {}
     total   = 0
 
     for layer in prj.mapLayers().values():
@@ -197,7 +423,7 @@ def configure_all_layers(project=None):
         if not gp:
             continue
         if gp not in engines:
-            engines[gp] = GDBEngine(gp)
+            engines[gp] = get_engine(gp, project=prj, refresh=True)
         n = configure_layer(layer, engines[gp])
         if n:
             total += 1

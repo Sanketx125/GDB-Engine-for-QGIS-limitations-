@@ -1,20 +1,22 @@
 [general]
 name= GDB Engine Tools
 qgisMinimumVersion=3.16
-description=Fixes QGIS limitations with ESRI File GDB - auto-applies workspace domains, cascading Class→Sub_Class, and provides Workspace Domains viewer like ArcCatalog
-version=1.0.0
+description= GDB support for QGIS: auto domains, cascading subtypes, Create Features panel, and Workspace Domains viewer
+version=2.0.0
 author=GDB Engine
 email=
-about=Automatically fixes all QGIS limitations when working with ESRI File GDB:
-    1. Class field shows labeled dropdown (not raw integer codes)
-    2. Sub_Class cascades based on selected Class - exactly like ArcGIS
-    3. All domain fields get proper dropdowns from GDB workspace domains
-    4. Survey Date gets calendar date picker
-    5. Workspace Domains viewer dialog (like ArcCatalog Domains popup)
-    All fixes apply automatically when GDB layers are loaded - no manual scripts needed.
+about=Brings full ESRI File Geodatabase support to QGIS — works with ANY .gdb schema automatically:
+    1. All domain fields get proper dropdown widgets (CodedValue + Range domains)
+    2. Cascading subtypes work with any field names (reads SubtypeFieldName from GDB)
+    3. ArcGIS-style Create Features panel — click a subtype, pick a tool, start drawing
+    4. Workspace Domains viewer/editor (like ArcCatalog)
+    5. Date fields get calendar date picker
+    6. Multi-GDB support — handles multiple .gdb files in one project
+    7. GDAL version check and proper error logging
+    All fixes apply automatically when GDB layers are loaded — no manual configuration needed.
 tracker=
 repository=
-tags=gdb,geodatabase,domains,editing
+tags=gdb,geodatabase,domains,editing,arcgis,subtypes,digitizing
 homepage=
 category=Vector
 icon=icon.png
