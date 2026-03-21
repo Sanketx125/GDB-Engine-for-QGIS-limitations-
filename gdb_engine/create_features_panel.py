@@ -1857,7 +1857,13 @@ class CreateFeaturesPanel(QDockWidget):
             skip = (field or '').lower()
             for i, f in enumerate(layer.fields()):
                 if 'code' in f.name().lower() and f.name().lower() != skip:
-                    expr = str(code) if f.isNumeric() else f"'{code}'"
+                    if f.isNumeric():
+                        try:
+                            expr = str(int(float(str(code))))
+                        except (ValueError, TypeError):
+                            expr = f"'{code}'"
+                    else:
+                        expr = f"'{code}'"
                     layer.setDefaultValueDefinition(i, QgsDefaultValue(expr))
                     break
 
@@ -1870,6 +1876,21 @@ class CreateFeaturesPanel(QDockWidget):
 
     @staticmethod
     def _set_template(layer, field_name, code):
+        """Set QgsDefaultValue on the subtype field so new features inherit
+        the selected template's code.
+
+        TYPE CONSISTENCY RULE — must match how configure_layer builds the ValueMap:
+          • Numeric field (Integer subtype code like 2):
+              expr = str(int(code)) e.g. "2" → evaluates to int 2
+              ValueMap stores int 2  →  MATCH ✓
+          • String field (alphanumeric code like "A0"):
+              expr = f"'{code}'"  e.g. "'A0'" → evaluates to str "A0"
+              ValueMap stores str "A0"  →  MATCH ✓
+
+        WRONG approach (always string expression):
+          expr = f"'{code}'"  → str "2" → QGIS converts to int 2 when storing
+          in Integer field → ValueMap has int 2 → comparison fails → "(2)" shown.
+        """
         if not field_name:
             return
         idx = layer.fields().indexFromName(field_name)
@@ -1881,8 +1902,14 @@ class CreateFeaturesPanel(QDockWidget):
         if idx < 0:
             log.warning("Field '%s' not found in '%s'", field_name, layer.name())
             return
-        fld  = layer.fields().at(idx)
-        expr = str(code) if fld.isNumeric() else f"'{code}'"
+        fld = layer.fields().at(idx)
+        if fld.isNumeric():
+            try:
+                expr = str(int(float(str(code))))   # "2" → evaluates to int 2
+            except (ValueError, TypeError):
+                expr = f"'{code}'"                  # non-numeric code in numeric field
+        else:
+            expr = f"'{code}'"                      # "'A0'" → evaluates to str "A0"
         layer.setDefaultValueDefinition(idx, QgsDefaultValue(expr))
 
     # ── Digitising tools ─────────────────────────────────────────────

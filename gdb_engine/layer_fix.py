@@ -356,8 +356,23 @@ def configure_layer(layer, engine, force_renderer=False):
 
         # --- Subtype field (e.g. "Class"): ValueMap from subtype_domain ---
         if cascaded and flower == subtype_field_lower and subtype_domain:
-            vm = [{label: code
-                  for code, label in sorted(subtype_domain.items(), key=lambda x: x[1])}]
+            # TYPE CONSISTENCY: ValueMap codes must be the same Python type
+            # as what QGIS stores in the field. If the field is Integer,
+            # storing string "2" works but QGIS renders it as "(2)" because
+            # it compares stored int 2 against string "2" in the map → mismatch.
+            # Fix: coerce codes to int for numeric fields, keep as str otherwise.
+            fld_obj = fields.at(idx)
+            def _coerce_code(c, _numeric=fld_obj.isNumeric()):
+                if _numeric:
+                    try:
+                        return int(float(str(c)))
+                    except (ValueError, TypeError):
+                        return str(c)   # non-numeric code in numeric field (e.g. "A0")
+                return str(c)
+
+            vm = [{label: _coerce_code(code)
+                   for code, label in sorted(subtype_domain.items(),
+                                             key=lambda x: x[1])}]
             layer.setEditorWidgetSetup(
                 idx, QgsEditorWidgetSetup('ValueMap', {'map': vm}))
             fixes += 1
