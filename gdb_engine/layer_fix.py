@@ -197,11 +197,19 @@ def gdb_engine_form_open(dialog, layer, feature):
         _set_code(first_dep_w)
 
     # -----------------------------------------------------------------------
-    # Wire signals
+    # Wire signals.
+    #
+    # BUG FIXED: the old code called `widget.currentIndexChanged.disconnect()`
+    # with no argument, which disconnects ALL slots — including any that QGIS
+    # or other plugins connected internally. This silently broke other
+    # functionality.
+    #
+    # Fix: store our handler in a local variable and disconnect ONLY our slot
+    # using the two-argument form: signal.disconnect(handler).
     # -----------------------------------------------------------------------
+
     if isinstance(subtype_widget, QComboBox) and dep_widgets:
-        # Capture references for the closure
-        _cw  = code_widget
+        _cw   = code_widget
         _deps = dep_widgets
 
         def _on_subtype_changed(index,
@@ -209,14 +217,14 @@ def gdb_engine_form_open(dialog, layer, feature):
             code = sw.itemData(index)
             for _, (dw, dm) in deps.items():
                 _fill_dependent(dw, dm, code)
-            # After refilling, update Code from first dep
             if cw and deps:
                 first_dw = next(iter(deps.values()))[0]
                 val = first_dw.itemData(first_dw.currentIndex())
                 cw.setText(str(val) if val is not None else '')
 
+        # Disconnect ONLY our slot if already connected (e.g. form re-opened)
         try:
-            subtype_widget.currentIndexChanged.disconnect()
+            subtype_widget.currentIndexChanged.disconnect(_on_subtype_changed)
         except (TypeError, RuntimeError):
             pass
         subtype_widget.currentIndexChanged.connect(_on_subtype_changed)
@@ -230,8 +238,9 @@ def gdb_engine_form_open(dialog, layer, feature):
             val = dw.itemData(index)
             cw.setText(str(val) if val is not None else '')
 
+        # Disconnect ONLY our slot if already connected
         try:
-            first_dep_w.currentIndexChanged.disconnect()
+            first_dep_w.currentIndexChanged.disconnect(_on_dep_changed)
         except (TypeError, RuntimeError):
             pass
         first_dep_w.currentIndexChanged.connect(_on_dep_changed)
@@ -246,19 +255,22 @@ __main__.gdb_engine_form_open = gdb_engine_form_open
 #  Subtype renderer
 # ---------------------------------------------------------------------------
 
-def _apply_subtype_renderer(layer, cascade):
+def _apply_subtype_renderer(layer, cascade, force=False):
     """Apply a QgsCategorizedSymbolRenderer so the canvas shows per-subtype colours.
 
     Uses the same HSL hue-rotation formula as the Create Features panel so the
     legend colours always match what the panel shows.
-    Skips layers that already have a categorized renderer (don't override
-    something the user set up manually).
+
+    BUG FIXED: the old code skipped if already categorized, which meant domain
+    edits made via WorkspaceDomainsDialog never updated the renderer colors.
+    Now accepts a `force` flag: configure_layer() passes force=True when called
+    from domains_dialog._apply_changes() so colors always stay in sync.
     """
-    # Already categorized — leave it alone
-    if isinstance(layer.renderer(), QgsCategorizedSymbolRenderer):
+    # Already categorized AND not a forced refresh — leave it alone
+    if isinstance(layer.renderer(), QgsCategorizedSymbolRenderer) and not force:
         return
 
-    subtype_field = cascade['subtype_field']
+    subtype_field  = cascade['subtype_field']
     subtype_domain = cascade['subtype_domain']
     if not subtype_field or not subtype_domain:
         return
@@ -300,8 +312,17 @@ def _apply_subtype_renderer(layer, cascade):
 #  Layer configuration
 # ---------------------------------------------------------------------------
 
-def configure_layer(layer, engine):
-    """Apply all widget fixes to a single layer.  Returns number of fields fixed."""
+def configure_layer(layer, engine, force_renderer=False):
+    """Apply all widget fixes to a single layer.  Returns number of fields fixed.
+
+    Parameters
+    ----------
+    layer : QgsVectorLayer
+    engine : GDBEngine
+    force_renderer : bool
+        Pass True when called after domain edits so the subtype renderer is
+        rebuilt even if the layer already has a categorized renderer.
+    """
     if not isinstance(layer, QgsVectorLayer):
         return 0
 
@@ -403,7 +424,7 @@ def configure_layer(layer, engine):
 
     # --- Apply per-subtype colour renderer so canvas matches the panel ---
     if cascaded and cascade.get('subtype_domain'):
-        _apply_subtype_renderer(layer, cascade)
+        _apply_subtype_renderer(layer, cascade, force=force_renderer)
 
     return fixes
 

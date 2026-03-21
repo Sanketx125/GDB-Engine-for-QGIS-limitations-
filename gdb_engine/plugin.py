@@ -46,6 +46,7 @@ class GDBEnginePlugin:
         self.menu    = "&GDB Engine"
         self._engines = {}   # gdb_path -> GDBEngine
         self._create_panel = None
+        self._domains_dlg  = None   # tracked separately; never use WA_DeleteOnClose
 
     # -- QGIS lifecycle ----------------------------------------------------
 
@@ -121,6 +122,9 @@ class GDBEnginePlugin:
             self._create_panel.deleteLater()
             self._create_panel = None
 
+        # Close Domains dialog if open
+        self._close_domains_dlg()
+
         for act in self.actions:
             self.iface.removePluginVectorMenu(self.menu, act)
             self.iface.removeToolBarIcon(act)
@@ -158,6 +162,7 @@ class GDBEnginePlugin:
         for gp in list(self._engines):
             clear_engine_cache(gp)
         self._engines.clear()
+        self._close_domains_dlg()
         if self._create_panel:
             self._create_panel.set_engines({})
 
@@ -191,8 +196,38 @@ class GDBEnginePlugin:
         else:
             self._create_panel.hide()
 
+    def _domains_dlg_alive(self):
+        """Return True if the domains dialog exists and hasn't been destroyed."""
+        if self._domains_dlg is None:
+            return False
+        try:
+            # Accessing any property on a deleted C++ Qt object raises RuntimeError
+            _ = self._domains_dlg.isVisible()
+            return True
+        except RuntimeError:
+            self._domains_dlg = None
+            return False
+
+    def _close_domains_dlg(self):
+        """Safely close and forget the domains dialog."""
+        if self._domains_dlg_alive():
+            try:
+                self._domains_dlg.close()
+            except RuntimeError:
+                pass
+        self._domains_dlg = None
+
     def _open_domains(self):
-        """Open the Workspace Domains viewer dialog."""
+        """Open the Workspace Domains viewer dialog.
+
+        BUG FIXED: the old code used WA_DeleteOnClose which deleted the C++
+        object while self._domains_dlg still held a Python reference. The next
+        call to _open_domains then called self._domains_dlg.isVisible() on the
+        deleted object → RuntimeError crash.
+
+        Fix: do NOT use WA_DeleteOnClose. Track liveness via _domains_dlg_alive()
+        which catches RuntimeError if the C++ object was somehow deleted anyway.
+        """
         # Build engines for every loaded GDB if not cached
         for layer in QgsProject.instance().mapLayers().values():
             gp = get_gdb_path(layer)
@@ -246,11 +281,14 @@ class GDBEnginePlugin:
                 self.iface.mainWindow(), "No Domains Found", msg)
             return
 
-        if not hasattr(self, '_domains_dlg') or not self._domains_dlg.isVisible():
-            self._domains_dlg = WorkspaceDomainsDialog(
-                engine, self._engines, self.iface.mainWindow())
-            self._domains_dlg.setAttribute(Qt.WA_DeleteOnClose)
-            self._domains_dlg.show()
-        else:
+        if self._domains_dlg_alive():
+            # Already open — bring to front
             self._domains_dlg.raise_()
             self._domains_dlg.activateWindow()
+        else:
+            self._domains_dlg = WorkspaceDomainsDialog(
+                engine, self._engines, self.iface.mainWindow())
+            # Do NOT set WA_DeleteOnClose — that deletes the C++ object while
+            # self._domains_dlg still holds a Python reference, causing a
+            # RuntimeError crash the next time _open_domains is called.
+            self._domains_dlg.show()
