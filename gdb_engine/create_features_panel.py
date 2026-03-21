@@ -1128,7 +1128,7 @@ from qgis.PyQt.QtGui import (
 )
 from qgis.core import (
     QgsCategorizedSymbolRenderer, QgsDefaultValue, QgsProject,
-    QgsSingleSymbolRenderer, QgsVectorLayer, QgsWkbTypes,
+    QgsSingleSymbolRenderer, QgsVectorLayer, QgsWkbTypes, Qgis,
 )
 
 from .gdb_engine import get_engine, get_gdb_path, get_ogr_layer_name
@@ -1321,6 +1321,17 @@ def _tool_icon(label):
         path.moveTo(3, 11); path.lineTo(5, 4); path.lineTo(12, 3)
         path.lineTo(13, 10); path.lineTo(7, 13); path.closeSubpath()
         p.setPen(fp); p.setBrush(fill); p.drawPath(path)
+    elif label == "Ortho Polygon":
+        path = QPainterPath()
+        path.moveTo(3, 12); path.lineTo(3, 5); path.lineTo(9, 5)
+        path.lineTo(9, 9); path.lineTo(13, 9); path.lineTo(13, 12)
+        path.closeSubpath()
+        p.setPen(QPen(QColor("#a64b00"), 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(QColor("#f3ddb8"))
+        p.drawPath(path)
+        p.setPen(QPen(QColor("#a64b00"), 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawLine(9, 5, 9, 8)
+        p.drawLine(9, 9, 12, 9)
     elif label == "Freehand":
         path = QPainterPath()
         path.moveTo(2, 11); path.cubicTo(5, 4, 8, 13, 14, 6)
@@ -1389,6 +1400,7 @@ def _grid_icon():
 # Freehand/Auto Complete Freehand use mActionStreamDigitize.
 _TOOLS_POLYGON = [
     ("polygon",       "Polygon",               "mActionDigitizeWithSegment"),
+    ("ortho_polygon", "Ortho Polygon",         "__ortho_polygon__"),
     ("rectangle",     "Rectangle",             "__shape_rectangle__"),
     ("circle",        "Circle",                "__shape_circle__"),
     ("ellipse",       "Ellipse",               "__shape_ellipse__"),
@@ -1446,6 +1458,9 @@ def _available_tools(iface, geom):
                            "mActionDigitizeWithSegment"):
             result.append((tid, label, action_name))
             continue
+        if action_name == "__ortho_polygon__":
+            result.append((tid, label, action_name))
+            continue
         # Shape sentinel strings (__shape_*__): need shape toolbar
         if action_name.startswith("__shape_"):
             if shape_tb_exists:
@@ -1486,6 +1501,7 @@ class CreateFeaturesPanel(QDockWidget):
         self._sel_field    = None
         self._sel_code     = None
         self._sel_tool_id  = None
+        self._custom_map_tool = None
         self._all_btns     = []
         self._tool_btns    = {}
         self._sections     = []
@@ -1636,6 +1652,16 @@ class CreateFeaturesPanel(QDockWidget):
     # ── Events ───────────────────────────────────────────────────────
 
     def _on_layers_changed(self, *_):
+        if self._custom_map_tool is not None:
+            layer = getattr(self._custom_map_tool, "layer", None)
+            alive = False
+            if layer is not None:
+                try:
+                    alive = QgsProject.instance().mapLayer(layer.id()) is not None
+                except RuntimeError:
+                    alive = False
+            if not alive:
+                self._deactivate_custom_tool()
         self.refresh()
 
     def _toggle_tools(self, expanded):
@@ -1668,6 +1694,38 @@ class CreateFeaturesPanel(QDockWidget):
                 1 if n == n.upper() else 0,
                 0 if '_' in n else 1, len(n), n.lower())
 
+    @staticmethod
+    def _layer_group_key(layer):
+        gp = get_gdb_path(layer)
+        if gp:
+            return gp
+        try:
+            src = layer.dataProvider().dataSourceUri().split('|')[0].strip()
+            if src:
+                return src
+        except Exception:
+            pass
+        try:
+            return f"layer:{layer.id()}"
+        except Exception:
+            return f"layer:{id(layer)}"
+
+    def _ensure_layer_editable(self, layer, action="edit this layer"):
+        if layer is None:
+            return False
+        if layer.isEditable():
+            return True
+        try:
+            if layer.startEditing():
+                return True
+        except Exception:
+            pass
+        self.iface.messageBar().pushMessage(
+            "Create Features",
+            f"\"{layer.name()}\" cannot enter edit mode, so the plugin cannot {action}.",
+            level=Qgis.Warning, duration=5)
+        return False
+
     def refresh(self):
         # Auto-register engines for any new GDB paths
         for lyr in QgsProject.instance().mapLayers().values():
@@ -1685,6 +1743,7 @@ class CreateFeaturesPanel(QDockWidget):
             except RuntimeError:
                 still_alive = False  # C++ object already deleted
             if not still_alive:
+                self._deactivate_custom_tool()
                 self._sel_layer   = None
                 self._sel_field   = None
                 self._sel_code    = None
@@ -1698,7 +1757,8 @@ class CreateFeaturesPanel(QDockWidget):
             if w:
                 w.deleteLater()
 
-        # Deduplicate layers by (gdb_path, display_name)
+        # Deduplicate layers by source + display name so GDB and non-GDB
+        # vector layers can all appear in the panel.
         uniq = {}
         for lyr in QgsProject.instance().mapLayers().values():
             if not isinstance(lyr, QgsVectorLayer):
@@ -1708,10 +1768,8 @@ class CreateFeaturesPanel(QDockWidget):
                                           QgsWkbTypes.PolygonGeometry):
                 continue
             gp = get_gdb_path(lyr)
-            if not gp:
-                continue
             dn  = self._display_name(lyr, self._engines.get(gp))
-            key = (gp, _panel_key(dn))
+            key = (self._layer_group_key(lyr), _panel_key(dn))
             if key not in uniq or self._rank(lyr) < self._rank(uniq[key]):
                 uniq[key] = lyr
 
@@ -1836,14 +1894,18 @@ class CreateFeaturesPanel(QDockWidget):
         sender = self.sender()
         self._uncheck_all(sender)
 
+        self.iface.setActiveLayer(layer)
+        if not self._ensure_layer_editable(layer, "start digitizing on it"):
+            if sender is not None:
+                sender.blockSignals(True)
+                sender.setChecked(False)
+                sender.blockSignals(False)
+            return
+
         self._sel_layer   = layer
         self._sel_field   = field
         self._sel_code    = code
         self._sel_tool_id = self._default_tool(layer.geometryType())
-
-        self.iface.setActiveLayer(layer)
-        if not layer.isEditable():
-            layer.startEditing()
 
         self._set_template(layer, field, code)
 
@@ -1855,17 +1917,20 @@ class CreateFeaturesPanel(QDockWidget):
         has_dep_fields = bool(cascade and cascade.get('dependent_fields'))
         if not has_dep_fields and code is not None:
             skip = (field or '').lower()
-            for i, f in enumerate(layer.fields()):
-                if 'code' in f.name().lower() and f.name().lower() != skip:
-                    if f.isNumeric():
-                        try:
-                            expr = str(int(float(str(code))))
-                        except (ValueError, TypeError):
-                            expr = f"'{code}'"
-                    else:
+            code_fields = [
+                (i, f) for i, f in enumerate(layer.fields())
+                if 'code' in f.name().lower() and f.name().lower() != skip
+            ]
+            if len(code_fields) == 1:
+                i, f = code_fields[0]
+                if f.isNumeric():
+                    try:
+                        expr = str(int(float(str(code))))
+                    except (ValueError, TypeError):
                         expr = f"'{code}'"
-                    layer.setDefaultValueDefinition(i, QgsDefaultValue(expr))
-                    break
+                else:
+                    expr = f"'{code}'"
+                layer.setDefaultValueDefinition(i, QgsDefaultValue(expr))
 
         self._update_tools(layer.geometryType())
         # toggle=False — programmatic call, never deactivates
@@ -1954,6 +2019,46 @@ class CreateFeaturesPanel(QDockWidget):
     def _find_shape_mode_action(self):
         mw = self.iface.mainWindow()
         return mw.findChild(QAction, 'mActionDigitizeShape')
+
+    def _on_custom_tool_deactivated(self):
+        self._custom_map_tool = None
+
+    def _deactivate_custom_tool(self):
+        tool = self._custom_map_tool
+        if tool is None:
+            return
+        self._custom_map_tool = None
+        canvas = self.iface.mapCanvas()
+        try:
+            if canvas.mapTool() is tool:
+                canvas.unsetMapTool(tool)
+        except (RuntimeError, AttributeError):
+            pass
+
+    def _activate_ortho_tool(self):
+        layer = self._sel_layer
+        if layer is None or layer.geometryType() != QgsWkbTypes.PolygonGeometry:
+            return False
+
+        self.iface.setActiveLayer(layer)
+        if not self._ensure_layer_editable(layer, "start Ortho Polygon digitizing"):
+            return False
+
+        self._deactivate_stream()
+        self._deactivate_shape_mode()
+        self._deactivate_custom_tool()
+
+        try:
+            from .ortho_polygon_tool import OrthogonalPolygonTool
+            tool = OrthogonalPolygonTool(self.iface.mapCanvas(), layer, self.iface)
+        except Exception:
+            log.exception("Failed to activate Ortho Polygon tool")
+            return False
+
+        tool.deactivated.connect(self._on_custom_tool_deactivated)
+        self._custom_map_tool = tool
+        self.iface.mapCanvas().setMapTool(tool)
+        return True
 
     # Map our shape keyword → substring to match inside QToolButton.toolTip()
     # Ground-truth from live QGIS console output:
@@ -2049,9 +2154,16 @@ class CreateFeaturesPanel(QDockWidget):
 
         if self._sel_layer:
             self.iface.setActiveLayer(self._sel_layer)
-            if not self._sel_layer.isEditable():
-                self._sel_layer.startEditing()
+            if not self._ensure_layer_editable(self._sel_layer, "start digitizing on it"):
+                return
             QApplication.processEvents()
+
+        if action_name == "__ortho_polygon__":
+            if not self._activate_ortho_tool():
+                self._trigger_add()
+            return
+
+        self._deactivate_custom_tool()
 
         # ── Shape sentinel strings (__shape_*__) ────────────────────────
         _SHAPE_KW = {
@@ -2129,6 +2241,7 @@ class CreateFeaturesPanel(QDockWidget):
                 btn.blockSignals(True)
                 btn.setChecked(False)
                 btn.blockSignals(False)
+            self._deactivate_custom_tool()
             self._deactivate_stream()
             self._deactivate_shape_mode()
             return
@@ -2221,6 +2334,7 @@ class CreateFeaturesPanel(QDockWidget):
     # ── Cleanup ──────────────────────────────────────────────────────
 
     def closeEvent(self, event):
+        self._deactivate_custom_tool()
         try:
             QgsProject.instance().layersAdded.disconnect(self._on_layers_changed)
             QgsProject.instance().layersRemoved.disconnect(self._on_layers_changed)

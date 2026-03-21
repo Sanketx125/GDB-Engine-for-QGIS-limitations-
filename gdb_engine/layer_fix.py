@@ -51,6 +51,21 @@ def _get_feature_value(feature, field_name):
     return None
 
 
+def _find_field(layer, field_name):
+    """Find a QgsField by name with case-insensitive fallback."""
+    fields = layer.fields()
+    idx = fields.indexFromName(field_name)
+    if idx >= 0:
+        return fields.at(idx)
+
+    wanted = field_name.lower()
+    for i in range(fields.count()):
+        field = fields.at(i)
+        if field.name().lower() == wanted:
+            return field
+    return None
+
+
 def _normalize_code(code):
     """Normalize a subtype code to a string key for dict lookup."""
     if code is None:
@@ -61,7 +76,37 @@ def _normalize_code(code):
         return str(code).strip()
 
 
-def _fill_dependent(widget, domain_map, subtype_code):
+def _coerce_code_for_field(field, code):
+    """Match ValueMap item data to the field's stored Python type."""
+    if code is None:
+        return None
+
+    text = str(code).strip()
+    if field is None:
+        return text
+    if not field.isNumeric():
+        return text
+
+    type_name = (field.typeName() or '').lower()
+    try:
+        num = float(text)
+    except (ValueError, TypeError):
+        return text
+
+    if any(token in type_name for token in ('real', 'double', 'float', 'decimal')):
+        return num
+    return int(num)
+
+
+def _build_value_map(domain_values, field):
+    """Build the QGIS ValueMap as a list of one-entry dicts."""
+    return [
+        {label: _coerce_code_for_field(field, code)}
+        for code, label in sorted(domain_values.items(), key=lambda x: x[1])
+    ]
+
+
+def _fill_dependent(widget, domain_map, subtype_code, field=None):
     """Populate a dependent ComboBox for the given subtype code."""
     key = _normalize_code(subtype_code)
     values = domain_map.get(key, {})
@@ -72,7 +117,7 @@ def _fill_dependent(widget, domain_map, subtype_code):
     widget.clear()
     widget.addItem('(NULL)', None)
     for code, label in sorted(values.items(), key=lambda x: x[1]):
-        widget.addItem(label, code)
+        widget.addItem(label, _coerce_code_for_field(field, code))
     for i in range(widget.count()):
         if widget.itemData(i) == prev:
             widget.setCurrentIndex(i)
@@ -157,10 +202,11 @@ def gdb_engine_form_open(dialog, layer, feature):
         if not isinstance(dep_w, QComboBox):
             continue
 
-        dep_widgets[dep_field] = (dep_w, domain_map)
+        dep_field_def = _find_field(layer, dep_field)
+        dep_widgets[dep_field] = (dep_w, domain_map, dep_field_def)
 
         # Populate with values for the current subtype
-        _fill_dependent(dep_w, domain_map, current_subtype)
+        _fill_dependent(dep_w, domain_map, current_subtype, dep_field_def)
 
         # Restore the existing stored value (for editing existing features)
         existing = _get_feature_value(feature, dep_field)
@@ -177,12 +223,14 @@ def gdb_engine_form_open(dialog, layer, feature):
     # -----------------------------------------------------------------------
     code_widget = None
     skip_lowers = {subtype_field.lower()} | {df.lower() for df in dependent_fields}
+    code_candidates = []
     for f in layer.fields():
         if 'code' in f.name().lower() and f.name().lower() not in skip_lowers:
             w = _find(dialog, f.name())
             if w and isinstance(w, QLineEdit):
-                code_widget = w
-                break
+                code_candidates.append(w)
+    if len(code_candidates) == 1:
+        code_widget = code_candidates[0]
 
     def _set_code(dep_w):
         """Write the dep_w's current itemData (raw code) into the Code field."""
@@ -215,8 +263,8 @@ def gdb_engine_form_open(dialog, layer, feature):
         def _on_subtype_changed(index,
                                 sw=subtype_widget, deps=_deps, cw=_cw):
             code = sw.itemData(index)
-            for _, (dw, dm) in deps.items():
-                _fill_dependent(dw, dm, code)
+            for _, (dw, dm, df) in deps.items():
+                _fill_dependent(dw, dm, code, df)
             if cw and deps:
                 first_dw = next(iter(deps.values()))[0]
                 val = first_dw.itemData(first_dw.currentIndex())
@@ -361,18 +409,7 @@ def configure_layer(layer, engine, force_renderer=False):
             # storing string "2" works but QGIS renders it as "(2)" because
             # it compares stored int 2 against string "2" in the map → mismatch.
             # Fix: coerce codes to int for numeric fields, keep as str otherwise.
-            fld_obj = fields.at(idx)
-            def _coerce_code(c, _numeric=fld_obj.isNumeric()):
-                if _numeric:
-                    try:
-                        return int(float(str(c)))
-                    except (ValueError, TypeError):
-                        return str(c)   # non-numeric code in numeric field (e.g. "A0")
-                return str(c)
-
-            vm = [{label: _coerce_code(code)
-                   for code, label in sorted(subtype_domain.items(),
-                                             key=lambda x: x[1])}]
+            vm = _build_value_map(subtype_domain, fields.at(idx))
             layer.setEditorWidgetSetup(
                 idx, QgsEditorWidgetSetup('ValueMap', {'map': vm}))
             fixes += 1
@@ -388,8 +425,7 @@ def configure_layer(layer, engine, force_renderer=False):
                 for sub_dict in domain_map.values():
                     all_vals.update(sub_dict)
                 if all_vals:
-                    vm = [{lbl: code for code, lbl in
-                          sorted(all_vals.items(), key=lambda x: x[1])}]
+                    vm = _build_value_map(all_vals, fields.at(idx))
                     layer.setEditorWidgetSetup(
                         idx, QgsEditorWidgetSetup('ValueMap', {'map': vm}))
                 fixes += 1
@@ -413,8 +449,7 @@ def configure_layer(layer, engine, force_renderer=False):
 
             elif domain_name in engine.all_domains and engine.all_domains[domain_name]:
                 vals = engine.all_domains[domain_name]
-                vm = [{lbl: code for code, lbl in
-                      sorted(vals.items(), key=lambda x: x[1])}]
+                vm = _build_value_map(vals, fields.at(idx))
                 layer.setEditorWidgetSetup(
                     idx, QgsEditorWidgetSetup('ValueMap', {'map': vm}))
                 fixes += 1

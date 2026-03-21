@@ -503,7 +503,7 @@ class WorkspaceDomainsDialog(QDialog):
         """Push changes to the shared engine and persist them in the project."""
         cleaned = self._validated_domains()
         if cleaned is None:
-            return
+            return False
 
         rename_map = {}
         deleted = set()
@@ -550,7 +550,7 @@ class WorkspaceDomainsDialog(QDialog):
                     continue
                 gp = get_gdb_path(layer)
                 if gp == self.engine.gdb_path:
-                    configure_layer(layer, self.engine)
+                    configure_layer(layer, self.engine, force_renderer=True)
         except Exception as e:
             log.warning("Could not re-apply widgets after domain edit: %s", e)
 
@@ -570,11 +570,14 @@ class WorkspaceDomainsDialog(QDialog):
             self, "Applied",
             "Domain changes applied, widgets refreshed, and overrides saved "
             "in the current QGIS project.")
+        return True
 
     def _ok_clicked(self):
-        if self._dirty:
-            self._apply_changes()
-        self.accept()
+        if not self._dirty:
+            self.accept()
+            return
+        if self._apply_changes():
+            self.accept()
 
     def closeEvent(self, event):
         if self._dirty:
@@ -584,8 +587,10 @@ class WorkspaceDomainsDialog(QDialog):
                 QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
                 QMessageBox.Cancel)
             if reply == QMessageBox.Yes:
-                self._apply_changes()
-                event.accept()
+                if self._apply_changes():
+                    event.accept()
+                else:
+                    event.ignore()
             elif reply == QMessageBox.No:
                 event.accept()
             else:

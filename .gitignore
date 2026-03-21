@@ -3,3 +3,10 @@ __pycache__/
 *.pyc
 
 # QGIS Plugin build outputs
+gdb_engine.zip
+
+# Local dev / tooling
+.claude/
+codex-config-backup.toml
+plugins/
+ortho_polygon_digitizer/

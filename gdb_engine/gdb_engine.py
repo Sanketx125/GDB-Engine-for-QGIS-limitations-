@@ -648,7 +648,16 @@ class GDBEngine:
             return []
 
         variants = {raw.lower(), GDBEngine._layer_key(raw)}
-        for sep in ('--', '—', '\\', '/', '|'):
+        normalized_path = re.sub(r'[\\/]+', '/', raw).strip('/')
+        if normalized_path:
+            variants.add(normalized_path.lower())
+            variants.add(GDBEngine._layer_key(normalized_path))
+            tail = normalized_path.split('/')[-1].strip()
+            if tail:
+                variants.add(tail.lower())
+                variants.add(GDBEngine._layer_key(tail))
+
+        for sep in ('--', '\u2014', '\u2013', '|'):
             if sep in raw:
                 tail = raw.split(sep)[-1].strip()
                 if tail:
@@ -668,7 +677,13 @@ class GDBEngine:
                     continue
                 value = node.text.strip()
                 if path == "./CatalogPath":
-                    value = value.replace('\\', '/').split('/')[-1]
+                    normalized = re.sub(r'[\\/]+', '/', value).strip('/')
+                    if normalized:
+                        candidates.append(normalized)
+                        tail = normalized.split('/')[-1].strip()
+                        if tail:
+                            candidates.append(tail)
+                    continue
                 if value:
                     candidates.append(value)
 

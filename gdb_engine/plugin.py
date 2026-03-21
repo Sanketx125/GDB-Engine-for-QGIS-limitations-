@@ -71,7 +71,7 @@ class GDBEnginePlugin:
             self.iface.mainWindow())
         self.act_create.setToolTip(
             "Toggle ArcGIS-style Create Features panel  (Ctrl+Shift+F)\n"
-            "Click a subtype to start digitising with that template")
+            "Click a template or category to start digitising")
         self.act_create.setShortcut(QKeySequence("Ctrl+Shift+F"))
         self.act_create.setCheckable(True)
         self.act_create.triggered.connect(self._toggle_create_panel)
@@ -118,6 +118,10 @@ class GDBEnginePlugin:
     def unload(self):
         # Remove Create Features panel
         if self._create_panel:
+            try:
+                self._create_panel.close()
+            except RuntimeError:
+                pass
             self.iface.removeDockWidget(self._create_panel)
             self._create_panel.deleteLater()
             self._create_panel = None
