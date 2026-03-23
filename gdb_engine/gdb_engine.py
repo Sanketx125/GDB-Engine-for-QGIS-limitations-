@@ -1,3 +1,5 @@
+
+
 """
 gdb_engine.py  --  GDB Engine (Universal)
 
@@ -9,6 +11,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -25,14 +28,12 @@ _ENGINE_CACHE = {}
 # ---------------------------------------------------------------------------
 
 def normalize_gdb_path(path):
-    """Normalize a GDB path for stable cache keys."""
     if not path:
         return None
     return os.path.normcase(os.path.normpath(os.path.abspath(path)))
 
 
 def get_gdb_path(layer):
-    """Return the .gdb directory path for a vector layer, or None."""
     from qgis.core import QgsVectorLayer
     if not isinstance(layer, QgsVectorLayer):
         return None
@@ -43,7 +44,6 @@ def get_gdb_path(layer):
 
 
 def get_ogr_layer_name(layer):
-    """Return the OGR layer name from the data source URI."""
     uri = layer.dataProvider().dataSourceUri()
     for part in uri.split('|'):
         p = part.strip()
@@ -53,9 +53,6 @@ def get_ogr_layer_name(layer):
 
 
 def check_gdal_version():
-    """Check if GDAL >= 3.3 (needed for GDB domain support).
-    Returns (ok: bool, version_string: str).
-    """
     ver = gdal.VersionInfo("RELEASE_NAME")
     try:
         parts = ver.split('.')
@@ -66,19 +63,16 @@ def check_gdal_version():
 
 
 def project_override_key(gdb_path):
-    """Project custom-property key used to persist domain overrides."""
     norm = normalize_gdb_path(gdb_path) or ''
     digest = hashlib.sha1(norm.encode('utf-8')).hexdigest()
     return f"GDBEngine/domain_overrides/{digest}"
 
 
 def _project_override_entry(gdb_path):
-    """Return the settings-style scope/key pair for project overrides."""
     return "GDBEngine", f"domain_overrides/{hashlib.sha1((normalize_gdb_path(gdb_path) or '').encode('utf-8')).hexdigest()}"
 
 
 def load_project_domain_overrides(gdb_path, project=None):
-    """Load project-scoped domain overrides for a GDB, if any."""
     if project is not None:
         prj = project
     else:
@@ -116,7 +110,6 @@ def load_project_domain_overrides(gdb_path, project=None):
 
 
 def save_project_domain_overrides(gdb_path, domains_meta, project=None):
-    """Persist domain overrides into the current QGIS project."""
     if project is not None:
         prj = project
     else:
@@ -138,14 +131,12 @@ def save_project_domain_overrides(gdb_path, domains_meta, project=None):
             prj.writeEntry(scope, entry_key, payload)
             return True
         except Exception as exc:
-            log.warning("Could not write project domain overrides for %s: %s",
-                        gdb_path, exc)
+            log.warning("Could not write project domain overrides for %s: %s", gdb_path, exc)
             return False
     return False
 
 
 def clear_project_domain_overrides(gdb_path, project=None):
-    """Remove any project-scoped domain overrides for a GDB."""
     if project is not None:
         prj = project
     else:
@@ -166,8 +157,7 @@ def clear_project_domain_overrides(gdb_path, project=None):
             prj.removeEntry(scope, entry_key)
             return True
         except Exception as exc:
-            log.warning("Could not remove project domain overrides for %s: %s",
-                        gdb_path, exc)
+            log.warning("Could not remove project domain overrides for %s: %s", gdb_path, exc)
             return False
     if hasattr(prj, 'writeEntry'):
         scope, entry_key = _project_override_entry(gdb_path)
@@ -175,14 +165,12 @@ def clear_project_domain_overrides(gdb_path, project=None):
             prj.writeEntry(scope, entry_key, '')
             return True
         except Exception as exc:
-            log.warning("Could not clear project domain overrides for %s: %s",
-                        gdb_path, exc)
+            log.warning("Could not clear project domain overrides for %s: %s", gdb_path, exc)
             return False
     return False
 
 
 def clear_engine_cache(gdb_path=None):
-    """Clear one cached engine or the whole cache."""
     if gdb_path is None:
         _ENGINE_CACHE.clear()
         return
@@ -190,7 +178,6 @@ def clear_engine_cache(gdb_path=None):
 
 
 def register_engine(engine):
-    """Register an engine instance in the shared cache."""
     key = normalize_gdb_path(engine.gdb_path)
     if key:
         _ENGINE_CACHE[key] = engine
@@ -198,7 +185,6 @@ def register_engine(engine):
 
 
 def get_engine(gdb_path, project=None, refresh=False):
-    """Return a shared engine instance for the given GDB path."""
     key = normalize_gdb_path(gdb_path)
     if not key:
         return None
@@ -222,17 +208,25 @@ class GDBEngine:
       - all_domains_meta     : list of rich metadata dicts
       - _field_domains       : layer_lower -> {field_name: domain_name}
       - _cascade_layers      : layer_lower -> cascade info dict
+      - _layer_crs_wkt       : layer_lower -> WKT CRS string
+                               Used to reproject geometries when layer CRS
+                               shows as "()" in QGIS.
     """
 
     def __init__(self, gdb_path):
-        self.gdb_path          = normalize_gdb_path(gdb_path) or gdb_path
-        self.all_domains       = {}       # domain_name -> {code: label}
-        self.all_domains_meta  = []       # [{name, description, field_type, ...}]
-        self._domains_meta_by_name = {}   # domain_name -> metadata dict
-        self._field_domains    = {}       # layer_lower -> {FieldName: domain_name}
-        self._all_layer_fields = {}       # layer_lower -> [field_name_lower, ...]
-        self._cascade_layers   = {}       # layer_lower -> cascade dict
-        self._layer_display_names = {}    # layer_key -> display name
+        self.gdb_path             = normalize_gdb_path(gdb_path) or gdb_path
+        self.all_domains          = {}
+        self.all_domains_meta     = []
+        self._domains_meta_by_name = {}
+        self._field_domains       = {}
+        self._all_layer_fields    = {}
+        self._non_nullable        = {}
+        self._field_types         = {}
+        self._cascade_layers      = {}
+        self._layer_display_names = {}
+        self._spatial_domains     = {}
+        self._layer_crs_wkt       = {}   # layer_key -> WKT string
+        self._layer_extents       = {}   # layer_key -> {xmin, ymin, xmax, ymax, wkt}
         self._load()
 
     # ------------------------------------------------------------------
@@ -253,13 +247,14 @@ class GDBEngine:
             ds = None
 
     def _read_basic_layer_info(self, ds):
-        """Populate layer skeletons via GDAL (field names + native domains)."""
+        """Populate layer skeletons + grab CRS WKT from GDAL (most reliable)."""
         self._all_layer_fields = {}
         self._field_domains = {}
         for i in range(ds.GetLayerCount()):
             lyr  = ds.GetLayerByIndex(i)
-            key  = self._layer_key(lyr.GetName())
-            self._layer_display_names.setdefault(key, lyr.GetName())
+            name = lyr.GetName()
+            key  = self._layer_key(name)
+            self._layer_display_names.setdefault(key, name)
             self._field_domains[key] = {}
             self._all_layer_fields[key] = []
             defn = lyr.GetLayerDefn()
@@ -270,6 +265,22 @@ class GDBEngine:
                 dname = fdefn.GetDomainName()
                 if dname:
                     self._field_domains[key][fname] = dname
+
+            # ── CRS from GDAL (preferred — GDAL reads the FileGDB SRS correctly)
+            srs = lyr.GetSpatialRef()
+            if srs is not None:
+                try:
+                    wkt = srs.ExportToWkt()
+                    if wkt:
+                        # Store under both raw lower and canonical key
+                        self._layer_crs_wkt[key] = wkt
+                        canonical = self._layer_key(name)
+                        if canonical and canonical != key:
+                            self._layer_crs_wkt[canonical] = wkt
+                        log.debug(
+                            "CRS WKT stored (GDAL) for '%s': %.60s…", name, wkt)
+                except Exception as e:
+                    log.debug("CRS export failed for '%s': %s", name, e)
 
     # ------------------------------------------------------------------
     #  GDB_Items XML parsing
@@ -286,14 +297,12 @@ class GDBEngine:
             )
             result = ds.ExecuteSQL(sql)
             if not result:
-                log.info("GDB_Items query returned no results for %s", self.gdb_path)
                 return
         except Exception as e:
             log.warning("Cannot query GDB_Items in %s: %s", self.gdb_path, e)
             return
 
-        layer_xmls = []   # collected for pass-2
-
+        layer_xmls = []
         for _ in range(result.GetFeatureCount()):
             feat = result.GetNextFeature()
             lname_raw  = feat.GetField("Name")
@@ -314,7 +323,6 @@ class GDBEngine:
 
         ds.ReleaseResultSet(result)
 
-        # Pass 2 -- Feature classes / tables (domains must be loaded first)
         for lname_raw, root in layer_xmls:
             try:
                 self._parse_feature_class(lname_raw, root)
@@ -324,7 +332,6 @@ class GDBEngine:
     # ------------------------------------------------------------------
 
     def _parse_domain(self, root):
-        """Parse a single CodedValueDomain or RangeDomain XML element."""
         dname_node = root.find(".//DomainName")
         if dname_node is None or not dname_node.text:
             return
@@ -377,15 +384,15 @@ class GDBEngine:
     # ------------------------------------------------------------------
 
     def _parse_feature_class(self, lname_raw, root):
-        """Parse a DEFeatureClassInfo / DETableInfo XML -- generic."""
         lname_lower = self._resolve_layer_storage_key(lname_raw, root)
 
         if lname_lower not in self._field_domains:
             self._field_domains[lname_lower] = {}
         if lname_lower not in self._all_layer_fields:
             self._all_layer_fields[lname_lower] = []
+        if lname_lower not in self._field_types:
+            self._field_types[lname_lower] = {}
 
-        # A. Default field -> domain mappings
         for field in root.findall(".//GPFieldInfoEx"):
             fname_node   = field.find("Name")
             fdomain_node = field.find("DomainName")
@@ -397,16 +404,157 @@ class GDBEngine:
             if fdomain_node is not None and fdomain_node.text:
                 self._field_domains[lname_lower][fname] = fdomain_node.text.strip()
 
-        # B. Subtypes -- fully generic
+            nullable_node = field.find("IsNullable")
+            if nullable_node is not None and nullable_node.text:
+                if nullable_node.text.strip().lower() == 'false':
+                    if lname_lower not in self._non_nullable:
+                        self._non_nullable[lname_lower] = set()
+                    self._non_nullable[lname_lower].add(fname.lower())
+
+            ftype_node = field.find("FieldType")
+            if ftype_node is not None and ftype_node.text:
+                self._field_types[lname_lower][fname.lower()] = ftype_node.text.strip()
+
+        # ── SpatialReference: prefer Extent/SpatialReference over GDAL/root XML.
+        # Some GDB layers (for example BuildingFootprint / Road_Poly in the
+        # bundled sample) are misreported by GDAL as UTM while the feature-class
+        # XML correctly says the storage CRS is geographic EPSG:4326.
+        sr_node = root.find("./Extent/SpatialReference")
+        if sr_node is None:
+            sr_node = root.find("./SpatialReference")
+        if sr_node is None:
+            sr_node = root.find(".//SpatialReference")
+        if sr_node is not None:
+
+            # A) WKT CRS — XML wins over GDAL when available
+            wkt_node = sr_node.find("WKT")
+            if wkt_node is not None and wkt_node.text:
+                wkt = wkt_node.text.strip()
+                for key in (lname_lower, self._layer_key(lname_raw)):
+                    if key:
+                        existing = self._layer_crs_wkt.get(key)
+                        self._layer_crs_wkt[key] = wkt
+                        if existing and existing != wkt:
+                            log.debug(
+                                "CRS WKT overridden by XML for '%s' key='%s'",
+                                lname_raw, key,
+                            )
+                        else:
+                            log.debug(
+                                "CRS WKT stored (XML) for '%s' key='%s': %.60s…",
+                                lname_raw, key, wkt,
+                            )
+
+            # B) XY fixed-point domain → valid coordinate range for OGR
+            try:
+                xo  = sr_node.find("XOrigin")
+                yo  = sr_node.find("YOrigin")
+                xys = sr_node.find("XYScale")
+                if (xo is not None and xo.text and
+                        yo is not None and yo.text and
+                        xys is not None and xys.text):
+                    x_origin = float(xo.text)
+                    y_origin = float(yo.text)
+                    xy_scale = float(xys.text)
+                    if xy_scale <= 0:
+                        raise ValueError("XYScale must be > 0")
+                    # FileGDB high-precision geometry uses a 53-bit fixed-point
+                    # coordinate domain. Using 32-bit here shrinks valid bounds
+                    # to nonsense like -400..-397.85 and breaks save-time checks.
+                    max_enc  = (1 << 53) - 1
+                    x_max    = x_origin + max_enc / xy_scale
+                    y_max    = y_origin + max_enc / xy_scale
+                    entry = {
+                        'xmin': x_origin,
+                        'ymin': y_origin,
+                        'xmax': x_max,
+                        'ymax': y_max,
+                    }
+                    extent = None
+                    try:
+                        xmin_node = root.find("./Extent/XMin")
+                        ymin_node = root.find("./Extent/YMin")
+                        xmax_node = root.find("./Extent/XMax")
+                        ymax_node = root.find("./Extent/YMax")
+                        if all(node is not None and node.text for node in (
+                                xmin_node, ymin_node, xmax_node, ymax_node)):
+                            extent = {
+                                'xmin': float(xmin_node.text),
+                                'ymin': float(ymin_node.text),
+                                'xmax': float(xmax_node.text),
+                                'ymax': float(ymax_node.text),
+                            }
+                            if not all(math.isfinite(value) for value in extent.values()):
+                                extent = None
+                    except ValueError:
+                        extent = None
+
+                    if extent is not None:
+                        contains_extent = (
+                            entry['xmin'] <= extent['xmin'] <= entry['xmax'] and
+                            entry['xmin'] <= extent['xmax'] <= entry['xmax'] and
+                            entry['ymin'] <= extent['ymin'] <= entry['ymax'] and
+                            entry['ymin'] <= extent['ymax'] <= entry['ymax']
+                        )
+                        if not contains_extent:
+                            log.warning(
+                                "Ignoring spatial domain for '%s' because it does not "
+                                "contain the dataset extent: domain=%s extent=%s",
+                                lname_raw, entry, extent,
+                            )
+                            entry = None
+
+                    if entry is not None:
+                        # Store under both raw key AND canonical key
+                        self._spatial_domains[lname_lower] = entry
+                        canonical = self._layer_key(lname_raw)
+                        if canonical and canonical != lname_lower:
+                            self._spatial_domains[canonical] = entry
+                        log.debug(
+                            "Spatial domain stored for '%s': "
+                            "X %.4f–%.4f  Y %.4f–%.4f",
+                            lname_raw, x_origin, x_max, y_origin, y_max,
+                        )
+            except (ValueError, ZeroDivisionError) as e:
+                log.debug("XY domain parse failed for '%s': %s", lname_raw, e)
+
+        # C) XML extent metadata — helpful when the provider reports a bogus
+        # layer extent and QGIS ends up digitising in nonsense map coordinates.
+        try:
+            xmin_node = root.find("./Extent/XMin")
+            ymin_node = root.find("./Extent/YMin")
+            xmax_node = root.find("./Extent/XMax")
+            ymax_node = root.find("./Extent/YMax")
+            extent_sr_node = root.find("./Extent/SpatialReference")
+            extent_wkt = ''
+            if extent_sr_node is not None:
+                extent_wkt = (extent_sr_node.findtext("WKT") or '').strip()
+            if all(node is not None and node.text for node in (
+                    xmin_node, ymin_node, xmax_node, ymax_node)):
+                extent = {
+                    'xmin': float(xmin_node.text),
+                    'ymin': float(ymin_node.text),
+                    'xmax': float(xmax_node.text),
+                    'ymax': float(ymax_node.text),
+                    'wkt': extent_wkt,
+                }
+                if all(math.isfinite(extent[k]) for k in ('xmin', 'ymin', 'xmax', 'ymax')):
+                    self._layer_extents[lname_lower] = extent
+                    canonical = self._layer_key(lname_raw)
+                    if canonical and canonical != lname_lower:
+                        self._layer_extents[canonical] = dict(extent)
+        except ValueError:
+            pass
+
+        # ── Subtypes ──────────────────────────────────────────────────────
         subtype_field_node = root.find(".//SubtypeFieldName")
         subtypes = root.findall(".//Subtype")
-
         if not subtypes or subtype_field_node is None or not subtype_field_node.text:
             return
 
-        subtype_field  = subtype_field_node.text.strip()   # e.g. "Class", "Type", "Category"
-        subtype_domain = {}       # code -> label
-        dependent_field_domains = {}  # field_name -> {subtype_code: domain_name}
+        subtype_field  = subtype_field_node.text.strip()
+        subtype_domain = {}
+        dependent_field_domains = {}
 
         for st in subtypes:
             st_name = st.find("SubtypeName")
@@ -414,28 +562,21 @@ class GDBEngine:
             if not (st_name is not None and st_code is not None
                     and st_name.text and st_code.text):
                 continue
-
             code = st_code.text
             subtype_domain[code] = st_name.text
 
-            # ALL dependent field -> domain mappings for this subtype
             for fi in st.findall(".//SubtypeFieldInfo"):
                 fi_fname  = fi.find("FieldName")
                 fi_domain = fi.find("DomainName")
                 if not (fi_fname is not None and fi_fname.text
                         and fi_domain is not None and fi_domain.text):
                     continue
-
                 dep_field       = fi_fname.text.strip()
                 dep_domain_name = fi_domain.text.strip()
-
-                # Skip the subtype field itself
                 if dep_field.lower() == subtype_field.lower():
                     continue
-
                 if dep_field not in dependent_field_domains:
                     dependent_field_domains[dep_field] = {}
-
                 dependent_field_domains[dep_field][code] = dep_domain_name
 
         if subtype_domain:
@@ -450,15 +591,12 @@ class GDBEngine:
     # ------------------------------------------------------------------
 
     def is_cascaded_layer(self, lname):
-        """Does this layer have subtype-driven cascading?"""
         return self._resolve_key(lname, self._cascade_layers) is not None
 
     def get_cascade_data(self, lname):
-        """Return the cascade dict for *lname*, or None."""
         key = self._resolve_key(lname, self._cascade_layers)
         if not key:
             return None
-
         raw = self._cascade_layers[key]
         dependent_fields = {}
         for field_name, subtype_map in raw.get('dependent_field_domains', {}).items():
@@ -466,28 +604,44 @@ class GDBEngine:
                 code: dict(self.all_domains.get(domain_name, {}))
                 for code, domain_name in subtype_map.items()
             }
-
         return {
             'subtype_field': raw['subtype_field'],
             'subtype_domain': dict(raw['subtype_domain']),
             'dependent_fields': dependent_fields,
-            'dependent_field_domains': copy.deepcopy(
-                raw.get('dependent_field_domains', {})),
+            'dependent_field_domains': copy.deepcopy(raw.get('dependent_field_domains', {})),
         }
 
     def get_layer_display_name(self, lname):
-        """Return the best known display name for a layer."""
         key = self._resolve_key(lname, self._layer_display_names)
         if not key:
             key = self._resolve_key(lname, self._field_domains)
         if not key:
-            key = self._resolve_key(lname, self._all_layer_fields)
-        if not key:
             key = self._layer_key(lname)
         return self._layer_display_names.get(key, lname)
 
+    def get_layer_crs_wkt(self, lname):
+        """Return WKT CRS string for the layer, or None.
+
+        This is the GDB's NATIVE coordinate system — the CRS in which
+        coordinates must be stored in the GDB file. Geometries must be
+        reprojected to this CRS before writing when the project/canvas
+        CRS differs.
+        """
+        if not lname:
+            return None
+        key = self._resolve_key(lname, self._layer_crs_wkt)
+        if key:
+            return self._layer_crs_wkt.get(key)
+        for variant in self._name_variants(lname):
+            if variant in self._layer_crs_wkt:
+                return self._layer_crs_wkt[variant]
+        log.debug(
+            "get_layer_crs_wkt: no WKT for '%s'. Available: %s",
+            lname, list(self._layer_crs_wkt.keys())[:10],
+        )
+        return None
+
     def get_domain_for_field(self, lname, ogr_name, fname):
-        """Look up the domain name for a specific field. Returns str or None."""
         fname_lower = fname.lower()
         for candidate in (ogr_name, lname):
             if not candidate:
@@ -496,43 +650,105 @@ class GDBEngine:
             if not key:
                 continue
             fd = self._field_domains[key]
-            # Direct match
             if fname in fd:
                 return fd[fname]
-            # Case-insensitive
             for k, v in fd.items():
                 if k.lower() == fname_lower:
                     return v
         return None
 
+    def get_spatial_domain(self, lname):
+        """Return {xmin, ymin, xmax, ymax} valid OGR coordinate range, or None."""
+        if not lname:
+            return None
+        key = self._resolve_key(lname, self._spatial_domains)
+        if key:
+            return self._spatial_domains.get(key)
+        for variant in self._name_variants(lname):
+            if variant in self._spatial_domains:
+                return self._spatial_domains[variant]
+        log.debug(
+            "get_spatial_domain: no entry for '%s'. Keys: %s",
+            lname, list(self._spatial_domains.keys())[:10],
+        )
+        return None
+
+    def get_layer_extent(self, lname):
+        """Return XML-derived extent metadata for a layer, or None."""
+        if not lname:
+            return None
+        key = self._resolve_key(lname, self._layer_extents)
+        if key:
+            data = self._layer_extents.get(key)
+            return dict(data) if data else None
+        for variant in self._name_variants(lname):
+            if variant in self._layer_extents:
+                data = self._layer_extents[variant]
+                return dict(data) if data else None
+        return None
+
+    def get_non_nullable_fields(self, lname):
+        key = self._resolve_key(lname, self._non_nullable)
+        if not key:
+            return set()
+        return set(self._non_nullable.get(key, ()))
+
+    def get_non_nullable_defaults(self, lname):
+        _INT_TYPES   = {'esrifieldtypeoid', 'esrifieldtypeinteger', 'esrifieldtypesmallinteger'}
+        _FLOAT_TYPES = {'esrifieldtypesingle', 'esrifieldtypedouble'}
+        _TEXT_TYPES  = {'esrifieldtypestring', 'esrifieldtypeglobalid',
+                        'esrifieldtypeguid', 'esrifieldtypexml'}
+        _SKIP_TYPES  = {'esrifieldtypegeometry', 'esrifieldtypeblob',
+                        'esrifieldtyperaster', 'esrifieldtypeoid'}
+
+        non_null = self.get_non_nullable_fields(lname)
+        if not non_null:
+            return {}
+
+        type_key = self._resolve_key(lname, self._field_types)
+        ftypes = self._field_types.get(type_key, {}) if type_key else {}
+
+        result = {}
+        for fname_lower in non_null:
+            if ('shape' in fname_lower or fname_lower.startswith('st_') or
+                    fname_lower in ('objectid', 'globalid', 'fid', 'oid')):
+                continue
+            esri_type = ftypes.get(fname_lower, '').lower()
+            if esri_type in _SKIP_TYPES:
+                continue
+            if esri_type in _INT_TYPES:
+                result[fname_lower] = '0'
+            elif esri_type in _FLOAT_TYPES:
+                result[fname_lower] = '0'
+            elif esri_type in _TEXT_TYPES:
+                result[fname_lower] = "''"
+            elif 'date' in esri_type:
+                continue
+            else:
+                result[fname_lower] = '0'
+        return result
+
     def get_domain_meta(self, domain_name):
-        """Return the metadata dict for a domain, or None."""
         return self._domains_meta_by_name.get(domain_name)
 
     def export_domains_meta(self):
-        """Return a deep copy of the unique domain metadata list."""
         return copy.deepcopy(self.all_domains_meta)
 
     def set_domains_meta(self, domains_meta):
-        """Replace the active domain definitions with the provided metadata."""
         self.all_domains = {}
         self.all_domains_meta = []
         self._domains_meta_by_name = {}
-
         for meta in domains_meta:
             clean = self._clean_domain_meta(meta)
             self._upsert_domain_meta(clean)
 
     def rename_domain_references(self, old_name, new_name):
-        """Rename a domain and update every field/subtype reference to it."""
         if not old_name or not new_name or old_name == new_name:
             return
-
         for field_domains in self._field_domains.values():
             for fname, dname in list(field_domains.items()):
                 if dname == old_name:
                     field_domains[fname] = new_name
-
         for cascade in self._cascade_layers.values():
             for subtype_map in cascade.get('dependent_field_domains', {}).values():
                 for subtype_code, dname in list(subtype_map.items()):
@@ -540,15 +756,12 @@ class GDBEngine:
                         subtype_map[subtype_code] = new_name
 
     def remap_domain_references(self, rename_map):
-        """Apply a batch domain rename map without rename-chain side effects."""
         if not rename_map:
             return
-
         for field_domains in self._field_domains.values():
             for fname, dname in list(field_domains.items()):
                 if dname in rename_map:
                     field_domains[fname] = rename_map[dname]
-
         for cascade in self._cascade_layers.values():
             for subtype_map in cascade.get('dependent_field_domains', {}).values():
                 for subtype_code, dname in list(subtype_map.items()):
@@ -556,51 +769,36 @@ class GDBEngine:
                         subtype_map[subtype_code] = rename_map[dname]
 
     def remove_domain_references(self, domain_name):
-        """Remove every field/subtype reference to a deleted domain."""
         if not domain_name:
             return
-
         for field_domains in self._field_domains.values():
             for fname, dname in list(field_domains.items()):
                 if dname == domain_name:
                     field_domains.pop(fname, None)
-
         for cascade in self._cascade_layers.values():
             for dep_field, subtype_map in list(
                     cascade.get('dependent_field_domains', {}).items()):
-                cleaned = {
-                    code: dname for code, dname in subtype_map.items()
-                    if dname != domain_name
-                }
+                cleaned = {c: d for c, d in subtype_map.items() if d != domain_name}
                 if cleaned:
                     cascade['dependent_field_domains'][dep_field] = cleaned
                 else:
                     cascade['dependent_field_domains'].pop(dep_field, None)
 
     def domain_usage(self, domain_name):
-        """Return field/subtype references that currently use a domain."""
-        usage = {
-            'fields': [],
-            'subtypes': [],
-        }
+        usage = {'fields': [], 'subtypes': []}
         if not domain_name:
             return usage
-
         for layer_key, field_domains in self._field_domains.items():
             display = self._layer_display_names.get(layer_key, layer_key)
             for field_name, dname in field_domains.items():
                 if dname == domain_name:
                     usage['fields'].append((display, field_name))
-
         for layer_key, cascade in self._cascade_layers.items():
             display = self._layer_display_names.get(layer_key, layer_key)
-            for field_name, subtype_map in cascade.get(
-                    'dependent_field_domains', {}).items():
+            for field_name, subtype_map in cascade.get('dependent_field_domains', {}).items():
                 for subtype_code, dname in subtype_map.items():
                     if dname == domain_name:
-                        usage['subtypes'].append(
-                            (display, field_name, subtype_code))
-
+                        usage['subtypes'].append((display, field_name, subtype_code))
         return usage
 
     # ------------------------------------------------------------------
@@ -609,22 +807,18 @@ class GDBEngine:
 
     @staticmethod
     def _resolve_key(lname, dictionary):
-        """Find the best matching key: exact, canonical, then longest substring."""
         if not lname:
             return None
         low = lname.lower()
         if low in dictionary:
             return low
-
         canonical = GDBEngine._layer_key(lname)
         if canonical in dictionary:
             return canonical
-
         variants = GDBEngine._name_variants(lname)
         for variant in variants:
             if variant in dictionary:
                 return variant
-
         best, best_len = None, 0
         for key in dictionary:
             if key in low or (canonical and key in canonical):
@@ -635,18 +829,15 @@ class GDBEngine:
 
     @staticmethod
     def _layer_key(name):
-        """Canonical key for matching feature-class names across providers."""
         if not name:
             return ''
         return re.sub(r'[^a-z0-9]+', '', name.lower())
 
     @staticmethod
     def _name_variants(name):
-        """Common layer-name variants seen in QGIS/GDAL layer labels."""
         raw = (name or '').strip()
         if not raw:
             return []
-
         variants = {raw.lower(), GDBEngine._layer_key(raw)}
         normalized_path = re.sub(r'[\\/]+', '/', raw).strip('/')
         if normalized_path:
@@ -656,7 +847,6 @@ class GDBEngine:
             if tail:
                 variants.add(tail.lower())
                 variants.add(GDBEngine._layer_key(tail))
-
         for sep in ('--', '\u2014', '\u2013', '|'):
             if sep in raw:
                 tail = raw.split(sep)[-1].strip()
@@ -666,7 +856,6 @@ class GDBEngine:
         return [v for v in variants if v]
 
     def _resolve_layer_storage_key(self, lname_raw, root=None):
-        """Resolve one stable storage key for XML and GDAL layer metadata."""
         candidates = []
         if lname_raw:
             candidates.append(lname_raw)
@@ -686,26 +875,22 @@ class GDBEngine:
                     continue
                 if value:
                     candidates.append(value)
-
         for candidate in candidates:
             key = self._layer_key(candidate)
             if key in self._field_domains or key in self._all_layer_fields:
                 self._layer_display_names.setdefault(key, candidate)
                 return key
-
         for candidate in candidates:
             key = self._layer_key(candidate)
             if key:
                 self._layer_display_names.setdefault(key, candidate)
                 return key
-
         key = self._layer_key(lname_raw)
         self._layer_display_names.setdefault(key, lname_raw or key)
         return key
 
     @staticmethod
     def _clean_domain_meta(meta):
-        """Normalize a domain metadata record."""
         clean = {
             'name': str(meta.get('name', '')).strip(),
             'description': str(meta.get('description', '') or '').strip(),
@@ -717,7 +902,6 @@ class GDBEngine:
             'max_value': meta.get('max_value'),
             'coded_values': [],
         }
-
         if clean['domain_type'] == 'CodedValue':
             seen_codes = {}
             for cv in meta.get('coded_values', []):
@@ -734,20 +918,17 @@ class GDBEngine:
             clean['max_value'] = None
         else:
             clean['coded_values'] = []
-            clean['min_value'] = (
-                None if clean['min_value'] in ('', None) else str(clean['min_value']))
-            clean['max_value'] = (
-                None if clean['max_value'] in ('', None) else str(clean['max_value']))
-
+            clean['min_value'] = (None if clean['min_value'] in ('', None)
+                                  else str(clean['min_value']))
+            clean['max_value'] = (None if clean['max_value'] in ('', None)
+                                  else str(clean['max_value']))
         return clean
 
     def _upsert_domain_meta(self, meta):
-        """Insert or replace a domain so dict/list views stay consistent."""
         clean = self._clean_domain_meta(meta)
         name = clean['name']
         if not name:
             return
-
         if clean['domain_type'] == 'CodedValue':
             self.all_domains[name] = {
                 cv['code']: cv['description']
@@ -755,7 +936,6 @@ class GDBEngine:
             }
         else:
             self.all_domains[name] = {}
-
         if name in self._domains_meta_by_name:
             for idx, existing in enumerate(self.all_domains_meta):
                 if existing['name'] == name:
@@ -763,5 +943,4 @@ class GDBEngine:
                     break
         else:
             self.all_domains_meta.append(clean)
-
         self._domains_meta_by_name[name] = clean

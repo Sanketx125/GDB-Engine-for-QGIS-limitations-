@@ -55,6 +55,24 @@ class EngineLogicTests(unittest.TestCase):
             "RenamedDomain",
         )
 
+    def test_spatial_domain_is_not_collapsed_to_32bit_window(self):
+        expected_min_widths = {
+            "BuildingFootprint": 1_000_000,
+            "Road_Poly": 1_000_000,
+            "ULU_POLY": 1_000_000,
+            "Water_NW_Pnt": 1_000_000,
+        }
+        for layer_name, min_width in expected_min_widths.items():
+            bounds = self.engine.get_spatial_domain(layer_name)
+            self.assertIsNotNone(bounds, layer_name)
+            self.assertGreater(bounds["xmax"] - bounds["xmin"], min_width, layer_name)
+            self.assertGreater(bounds["ymax"] - bounds["ymin"], min_width, layer_name)
+
+    def test_xml_crs_overrides_gdal_for_problem_layers(self):
+        self.assertIn("GEOGCS", self.engine.get_layer_crs_wkt("BuildingFootprint"))
+        self.assertIn("GEOGCS", self.engine.get_layer_crs_wkt("Road_Poly"))
+        self.assertIn("PROJCS", self.engine.get_layer_crs_wkt("ULU_POLY"))
+
 
 if __name__ == "__main__":
     unittest.main()
